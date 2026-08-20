@@ -1,0 +1,696 @@
+%==============================================================================
+% Memory Compaction Acceleration Using PIM DPUs
+% Master Semester Project Report --- SAFARI Research Group, ETH Zurich
+%
+% Compiles on Overleaf out of the box (acmart is preinstalled).
+% Upload:  main.tex, refs.bib, and a figures/ folder with the PNGs.
+%==============================================================================
+\documentclass[sigconf,nonacm]{acmart}
+
+% --- housekeeping: strip the ACM reference/copyright furniture -------------
+\settopmatter{printacmref=false}
+\setcopyright{none}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+% --- packages --------------------------------------------------------------
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{subcaption}
+\usepackage{siunitx}
+\usepackage{xcolor}
+
+% figures live in ./figures/  (copy problem/problem/task4/results/figures here)
+\graphicspath{{figures/}}
+
+% draft-note macro --- delete \todo definition body to hide all notes at once
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+
+%==============================================================================
+\begin{document}
+
+\title{Memory Compaction Acceleration in Android Mobile Devices Using Processing-in-Memory DPUs}
+
+\author{Ismail Hassoun}
+\affiliation{%
+  \institution{SAFARI Research Group, ETH Z\"urich}
+  \city{Z\"urich}
+  \country{Switzerland}
+}
+\email{ismailhassoun7@gmail.com}
+
+%------------------------------------------------------------------------------
+\begin{abstract}
+Mobile devices slow down and waste energy when physical memory becomes fragmented:
+plenty of memory is free, but not in one contiguous piece. Operating systems fix
+this with \emph{memory compaction}, which shuffles movable pages together to open
+up large free regions. The catch is that compaction is almost pure page copying:
+pages are read from memory only to be written straight back to a nearby location.
+That is a poor use of the CPU, and a good fit for Processing-in-Memory (PIM),
+where small cores sit next to the memory and can do the copying in place. We ask
+a simple question---can PIM DPUs make compaction faster and cheaper, and if so,
+\emph{how should we use them?}
+
+To answer it we build a simulator around a faithful Linux-style buddy allocator,
+run two DPU designs through it, and measure real DPU cycle counts from the UPMEM
+functional simulator while modeling transfer and energy costs from published
+numbers. In \emph{migration-offload} the CPU decides which pages move and the DPUs
+only copy them; in \emph{full-offload} the CPU ships a compact description of
+memory and each DPU scans and copies on its own. The central finding is that the
+copy loop---the part PIM speeds up---is rarely where the time goes; the launch
+and data-transfer overhead around it is. So the way to win is to feed the DPUs
+coarsely. Sending pages in larger batches turns migration-offload from $0.45\times$
+(slower than the CPU) into $1.5\times$ at a single DPU, and a single-launch
+version reaches $4.6\times$ at one DPU and $13.9\times$ across 32 memory zones
+compacted in parallel, while using far less energy. Full-offload sends the least
+data but leans on slow on-DPU scanning, and its payoff swings widely with the
+fragmentation pattern. No single design wins everywhere---pointing toward a
+hybrid kernel that chooses its offloading strategy from the fragmentation it
+sees. We close with the operating-system work a real deployment still needs:
+page-table updates, TLB shootdown, and failure handling.
+\end{abstract}
+
+\keywords{Processing-in-Memory, UPMEM DPU, memory compaction, buddy allocator,
+fragmentation, near-data processing}
+
+\maketitle
+
+%==============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Long-running mobile systems fragment their physical memory badly. Apps are
+spawned and killed constantly, and without proactive anti-fragmentation the free
+page frames become scattered, so even when plenty of memory is free in aggregate,
+no contiguous run large enough for a high-order allocation
+remains~\cite{kim2015mobile}. This hurts exactly the features that depend on large
+contiguous buffers---huge pages, graphics and camera DMA buffers---and surfaces to
+the user as slow app launches, dropped frames, and energy wasted shuffling data
+around~\cite{kim2015mobile}. The Linux kernel combats fragmentation with
+\emph{memory compaction}: it isolates movable pages at one end of a memory zone,
+isolates free pages at the other, and migrates the movable pages into the free
+slots until a contiguous free region of the requested order
+appears~\cite{lwncompaction}.
+
+The defining property of compaction, for our purposes, is that it is
+\emph{memory-bound, not compute-bound}. The work is almost entirely page
+copying; the ``computation'' is little more than pointer bookkeeping in the
+allocator metadata. This is exactly the workload profile that
+Processing-in-Memory (PIM) targets. In a PIM system the compute units sit next
+to---or inside---the memory, so data movement that would otherwise cross the
+memory bus and pollute host caches stays local~\cite{mutlu2020primer}. If the
+pages to be compacted already reside in PIM-attached memory, moving the copy
+loop into the memory promises three benefits: it reduces traffic from the host
+memory bus, it frees the host CPU to run application code, and---because energy
+is dominated by data movement---it reduces energy~\cite{dally2015}.
+
+We investigate this promise concretely on the UPMEM DPU
+architecture~\cite{devaux2019}, the first commercially available general-purpose
+PIM system. A UPMEM module exposes many DRAM Processing Units (DPUs); each DPU is
+a small multithreaded in-order core with a private DRAM bank (MRAM) and a small
+scratchpad (WRAM), and---crucially---\emph{a DPU can only access its own MRAM}.
+This constraint shapes the entire design space: DPUs cannot cooperate to compact
+one memory zone, but many DPUs can each compact a different zone fully in
+parallel.
+
+Rather than propose a single accelerator and claim victory, we build and compare
+\emph{two} offload designs on equal footing, because the interesting question is
+\emph{which part of compaction should move to the DPU}:
+
+\begin{itemize}
+  \item \textbf{Migration-offload.} The host CPU performs the scan (deciding which
+        page moves where) and sends the DPUs a flat list of page-copy commands;
+        the DPUs only copy. We evaluate two dispatch strategies---a
+        pipelined \emph{wave} loop that overlaps host scanning with DPU copying,
+        and a single-launch \emph{oneshot} scheme that scans everything first,
+        then dispatches once. In the wave loop the \emph{batch size}---the number
+        of page-copy commands sent per launch---sets the transfer granularity,
+        and we find it is a first-order performance knob: because sustained
+        host--DPU bandwidth is only reached for large transfers, small batches
+        leave the DPU idle behind launch overhead.
+  \item \textbf{Full-offload.} The host ships a \emph{compressed page map} and
+        each DPU performs both the scan and the copy on-chip, returning only the
+        list of migrations it performed. This minimizes host-to-DPU traffic and
+        removes the host-side scan entirely, at the cost of running the scan on
+        a slow in-order DPU core.
+\end{itemize}
+
+\noindent\textbf{Contributions.}
+\begin{itemize}
+  \item A metadata-accurate simulator of DPU-offloaded memory compaction that
+        pairs a faithful Linux-style buddy allocator with the real per-DPU cycle
+        counts reported by the UPMEM functional simulator, and an analytical
+        model of transfer and energy cost calibrated from published UPMEM
+        measurements (\S\ref{sec:method}).
+  \item Two offload designs---migration-offload and full-offload---implemented
+        end-to-end and compared under identical workloads, including a
+        compressed page-map encoding that lets a DPU scan and plan migrations
+        with under 4\,bytes of metadata per page frame (\S\ref{sec:design}).
+  \item An evaluation across DPU count, fragmentation pattern, fill level,
+        batch size, and termination  (compaction can stop when target free page order is ready, or until memory is fully compact) that isolates where DPU time goes. We
+        show that launch/transfer overhead---not copying---dominates single-DPU
+        latency, that transfer granularity alone can flip the DPU from slower to
+        faster than the CPU (batch 32 to 128: $0.45\times$ to $1.5\times$), that
+        parallel zone compaction is the real source of speedup, and that
+        single-launch migration-offload is the strongest design point
+        (\S\ref{sec:eval}).
+  \item A discussion of the operating-system integration barriers (PTE updates,
+        TLB shootdown, mid-migration failure, trigger policy) that separate this
+        simulation from a deployable system (\S\ref{sec:discussion}).
+\end{itemize}
+
+%==============================================================================
+\section{Background}
+\label{sec:bg}
+
+\subsection{Buddy allocation and compaction}
+Linux tracks free memory per zone as an array of free lists indexed by
+\emph{order}: \texttt{free\_area[k]} holds blocks of $2^{k}$ contiguous page
+frames, aligned to their size. Allocation of order $k$ splits a larger block
+when necessary; freeing coalesces a block with its buddy (found by XOR-ing the
+frame number with the block size) whenever both halves are free. A request for a
+high order fails when no block of that order can be assembled, even if many
+lower-order blocks are free---this is external fragmentation.
+
+Compaction repairs this without swapping. Within a zone, a \emph{migrate}
+scanner walks upward collecting movable, in-use pages, while a \emph{free}
+scanner walks downward collecting free target pages; the kernel copies each
+movable page into a free slot and updates its page-table mappings, until the two
+scanners meet or the requested contiguous region has formed. Pages marked
+unmovable (kernel-pinned) act as immovable obstacles that cap how much a region
+can be defragmented.
+
+\subsection{The UPMEM DPU architecture}
+A UPMEM DIMM replaces standard DRAM chips with PIM-enabled chips. Each chip hosts
+several DPUs; a fully populated system has thousands. Every DPU is a
+32-bit in-order core with hardware support for up to 24 hardware threads
+(\emph{tasklets}) that hide memory latency by interleaving, a small fast
+scratchpad memory (WRAM, \SI{64}{\kilo\byte}), and a private DRAM bank (MRAM,
+\SI{64}{\mega\byte}). DPUs cannot access host memory or each other's MRAM; the
+host explicitly copies data into MRAM before launch and out afterward. Transfers
+to/from many DPUs can proceed in parallel only when they move the \emph{same}
+number of bytes to the same symbol (a ``parallel'' broadcast/gather); otherwise
+they serialize.
+
+Two properties of this architecture dominate our results. First, MRAM is reached
+through a DMA engine with a \textbf{hard per-transfer limit of
+\SI{2048}{\byte}}: each \texttt{mram\_read}/\texttt{mram\_write} instruction moves
+at most 2\,KB between MRAM and WRAM~\cite{upmemsdk,gomezluna2022prim}, so larger
+MRAM transfers must be chunked (a call that exceeds the limit silently transfers
+only the first \SI{2048}{\byte}). Second,
+\textbf{small host--DPU transfers are extremely inefficient}: sustained
+bandwidth is only reached for large payloads, so a design that launches DPUs
+many times with small command lists pays a heavy fixed cost per
+launch~\cite{gomezluna2022prim}. Both properties steer the design toward large,
+infrequent transfers.
+
+%==============================================================================
+\section{Offload Designs}
+\label{sec:design}
+
+Both designs share the same host-side model of memory: a vector of
+\texttt{BuddyAllocator} zones (``banks''), one per DPU, each with its own page
+map and free lists. The host always owns the ground-truth allocator state; the
+DPU's job is to perform (or plan and perform) the page moves, after which the
+host updates its metadata. The two designs differ in \emph{where the scan runs}
+and \emph{what crosses the host--DPU boundary} (Table~\ref{tab:designs}).
+
+\subsection{Migration-offload: host scans, DPU copies}
+\label{sec:design:split}
+The host scans each bank exactly as the kernel would---isolating movable and
+free pages---and produces a list of \texttt{(src\_offset, dst\_offset)} copy
+commands, one per base page. It pushes this list to the DPU, which copies each
+page through its MRAM at realistic bandwidth and returns only its cycle count.
+The host then updates allocator metadata once per compound block.
+
+We implement two dispatch strategies:
+\begin{itemize}
+  \item \textbf{Wave.} A pipelined loop bounded by a batch size
+        (\texttt{COMPACT\_CLUSTER\_MAX}, default 32, matching the Linux cluster
+        size). While the DPUs copy batch $i$, the host scans batch $i{+}1$,
+        overlapping host and DPU work. 
+  \item \textbf{Oneshot.} The host scans each bank to completion first, then
+        issues a \emph{single} launch with the full command list. There is no
+        host/DPU overlap, but there is also only one launch's worth of fixed
+        overhead, and the single large transfer approaches sustained bandwidth.
+        This models a ``plan on the host, then offload'' policy.
+\end{itemize}
+
+Orthogonally, both strategies support two \textbf{termination} policies:
+\emph{target} (stop as soon as the requested order-$k$ block is formable) and
+\emph{fullcompact} (run until the scanners cross, fully compacting the zone).
+
+\subsection{Full-offload: DPU scans and copies}
+\label{sec:design:full}
+Here the host compresses each bank's page map into one 32-bit descriptor per
+page frame and ships it to the DPU. The DPU loads the map into WRAM, runs the
+two converging scanners itself, records each migration as an 8-byte
+\texttt{(src, dst, order)} pair, copies the blocks, and returns the pair list
+plus split scan/copy cycle counts. The host replays the returned pairs against
+its allocator to stay consistent.
+
+The compressed descriptor packs everything the on-DPU scanner needs into
+\SI{32}{bits}: the free/movable/head/tail flags, the buddy order, and the
+compound-page head index. Loading a 32\,MB zone's map (8192 frames $\times$
+4\,bytes $=$ \SI{32}{\kilo\byte}) exceeds the \SI{2048}{\byte} DMA limit by
+$16\times$, so the map load and the pair write-back both use chunked helpers
+that loop in \SI{2048}{\byte} steps.
+
+Full-offload runs in one of three modes: \textbf{FIXED} (migrate a fixed page
+budget, then stop), \textbf{TARGET} (stop once an order-$k$ block exists), and
+\textbf{COMPACT} (run until the scanners cross). To compare TARGET against the
+migration-offload paths without charging it for a full WRAM rescan after every pair,
+we also support a \emph{host-planned TARGET}: the host estimates the pair budget
+needed to open an order-$k$ slot and dispatches that as a FIXED workload, this is done only in simulation to compare migration offload and full offload "fairly", in a real system fulloffload is best used with FIXED or COMPACT modes only.
+
+\begin{table}[t]
+\caption{The two offload designs. Both keep authoritative allocator state on the
+host; they differ in where the scan runs and what crosses the boundary.}
+\label{tab:designs}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+ & \textbf{Migration-offload} & \textbf{Full-offload} \\
+\midrule
+Scan location   & Host CPU              & DPU \\
+Copy location   & DPU                   & DPU \\
+H2D payload     & copy commands         & compressed map \\
+                & (8\,B/page)           & (4\,B/frame) $+$ args \\
+D2H payload     & cycles (8\,B)         & results $+$ pairs (8\,B/mig.) \\
+Dispatch        & wave \emph{or} oneshot & single launch \\
+Termination     & target / fullcompact  & FIXED / TARGET / COMPACT \\
+Host update     & \texttt{free\_block}  & \texttt{migrate\_block} \\
+DPU timing      & total cycles          & scan $+$ copy cycles \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%==============================================================================
+\section{Methodology}
+\label{sec:method}
+
+\subsection{What is measured versus modeled}
+The simulator is deliberately \emph{metadata-accurate} rather than
+data-accurate: it maintains a faithful buddy allocator and page map and executes
+the real control flow of each design, but it does not move real user data and
+does not translate virtual to physical addresses. Three quantities are treated
+differently:
+\begin{itemize}
+  \item \textbf{DPU execution time is measured}, not modeled: the DPU kernel runs
+        on the UPMEM functional simulator and we read its hardware
+        \texttt{perfcounter} cycle counts, converting to time with the DPU
+        clock. The kernel copies through a fake MRAM heap so the copy loop incurs
+        realistic MRAM traffic.
+  \item \textbf{Host CPU time is modeled} from estimated per-operation cycle costs (scan,
+        split, copy) at a fixed CPU clock.
+  \item \textbf{Transfer time and energy are modeled} analytically from
+        published UPMEM bandwidth and power figures.
+\end{itemize}
+We \emph{do not} model page-table updates, TLB shootdown, or cache
+and locality effects; \S\ref{sec:discussion} explains why these matter for a
+real deployment and how they would change the picture.
+
+\subsection{Cost model constants}
+Table~\ref{tab:constants} lists the constants and their sources. They are
+single realistic averages, chosen to map one-to-one onto the quantities the
+simulator actually represents rather than to capture cache- or TLB-dependent
+behavior the model cannot see. Three levels of confidence are worth
+distinguishing. The bandwidth, transfer-overhead, and power figures are drawn
+from published UPMEM characterization~\cite{gomezluna2022prim,devaux2019} and the
+data-movement energy from~\cite{dally2015}. The per-page copy cost is an estimate
+of a cache-hot 4\,KB \texttt{memcpy}. The scan and split costs are deliberately
+coarse: we set the per-page scan cost so that scanning accounts for roughly
+$10\%$ of copy time, matching the balance we observe in the reference CPU path,
+rather than deriving it from a specific microarchitecture. Because our headline
+results turn on transfer and launch overhead rather than on these compute
+constants, the conclusions are not sensitive to their exact values.
+
+\begin{table}[t]
+\caption{Simulator cost-model constants (\texttt{support/types.h}).}
+\label{tab:constants}
+\small
+\begin{tabular}{@{}llp{3.4cm}@{}}
+\toprule
+Constant & Value & Source / justification \\
+\midrule
+\texttt{CPU\_FREQ\_GHZ}            & 3        & host clock \\
+\texttt{DPU\_FREQ\_MHZ}           & 400      & UPMEM DPU clock~\cite{upmemunleashed} \\
+\texttt{COST\_CPU\_COPY\_HOT\_CYCLES} & 2000 & approx.\ 4\,KB \texttt{memcpy}, cache-hot \\
+\texttt{COST\_SCAN\_PER\_PAGE\_CYCLES} & 40  & calibrated so scan $\approx$10\% of copy \\
+\texttt{COST\_SPLIT\_PER\_PAGE\_CYCLES} & 70 & buddy split bookkeeping \\
+\texttt{SERIAL\_BW\_MBPS}         & 300      & PrIM small-transfer BW~\cite{gomezluna2022prim} \\
+\texttt{FIXED\_TRANSFER\_OVERHEAD\_US} & 48  & deduced from PrIM~\cite{gomezluna2022prim} \\
+\texttt{LAUNCH\_OVERHEAD\_US}     & 15       & per-launch fixed cost \\
+\texttt{POWER\_HOST\_CPU\_ACTIVE\_W} & 1.5   & est., mobile-class CPU \\
+\texttt{POWER\_UPMEM\_DPU\_W}     & 0.15     & per-DPU active~\cite{devaux2019} \\
+\texttt{nJ\_per\_byte}            & 2        & bus data-movement energy~\cite{dally2015} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Workloads and parameter grid}
+\label{sec:method:grid}
+Each experiment allocates one \texttt{BuddyAllocator} zone per DPU
+(\SI{32}{\mega\byte}, 8192 frames), applies a fragmentation pattern, and asks
+each zone to form one order-10 (\SI{4}{\mega\byte}) block. Unless stated
+otherwise the defaults are: fill $0.5$ (fraction of occupied frames), no
+unmovable pages, a random spatial fragmentation pattern, and a single-page
+allocation pattern (\texttt{fixed0}, every occupied frame independent). The
+sweep varies:
+\begin{itemize}
+  \item \textbf{DPU count} $\in \{1,2,4,8,16,32\}$ (compile-time; one memory zone
+        per DPU, so the total problem grows with the DPU count);
+  \item \textbf{transfer model} $\in \{\text{parallel}, \text{serial}\}$;
+  \item \textbf{fill} $\in \{0.3, 0.5, 0.75\}$;
+  \item \textbf{unmovable fraction} $\in \{0, 0.0025, 0.004\}$;
+  \item \textbf{fragmentation pattern} $\in \{$random, checkerboard, clustered-8,
+        clustered-16, clustered-32$\}$;
+  \item \textbf{migration-offload batch size} $\in \{32, 64, 128\}$.
+\end{itemize}
+Reported speedups are averaged over 75 random seeds. Every run
+compares a CPU-only baseline against the offloaded path under identical zones and
+goals, so speedup is $t_\text{CPU}/t_\text{offload}$ on matched work.
+
+%==============================================================================
+\section{Evaluation}
+\label{sec:eval}
+
+We organize the evaluation around four questions: what does a single DPU cost and
+where does the time go (\S\ref{sec:eval:single}); how does the system scale with
+DPU count (\S\ref{sec:eval:scaling}); how is DPU time split between scanning,
+copying, and transfers (\S\ref{sec:eval:breakdown}); and how sensitive are the
+results to the fragmentation workload (\S\ref{sec:eval:frag}). We close with
+energy (\S\ref{sec:eval:energy}).
+
+\subsection{Single-DPU reference point}
+\label{sec:eval:single}
+We first fix the intuition with the simplest case: one DPU, one zone,
+compacting the default fragmented map. Table~\ref{tab:single} shows the
+end-to-end latency and its dominant term for each design.
+
+\begin{table}[t]
+\caption{Single-DPU latency at the default workload (mean over 75 seeds, \si{\micro\second}).
+The DPU \emph{copy} loop is faster than the CPU's; every offload loses or wins on
+the overhead \emph{around} the copy.}
+\label{tab:single}
+\small
+\begin{tabular}{@{}lrlr@{}}
+\toprule
+Design & Total & Dominant term & DPU copy \\
+\midrule
+CPU baseline           & 1453 & host copy 1359      & --- \\
+Full-offload (COMPACT) & 3249 & DPU scan 2603 & 237 \\
+Migration, wave (b=32)     & 3226 & launch/xfer 3133 & 130 \\
+Migration, wave (b=128)    &  923 & launch/xfer 829     & 120 \\
+Migration, oneshot         & 196 & launch/xfer 102 & 117 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two lessons follow. First, \emph{the DPU is not the problem}: its copy loop takes
+only \SIrange{117}{237}{\micro\second}, an order of magnitude less than the CPU's
+\SI{1359}{\micro\second} for the same pages. PIM does accelerate the copy.
+Second, \emph{the overhead around the copy decides everything}. The wave design
+with the default batch size spends \SI{3133}{\micro\second}---97\% of its
+time---in repeated launch and transfer, because many small command lists never
+reach sustained bus bandwidth; raising the batch size to 128 cuts total latency
+$3.5\times$. Full-offload sends the least data but spends
+\SI{2603}{\micro\second} scanning on the slow in-order DPU core. Only oneshot
+migration-offload keeps both costs small---one launch, one large transfer, scan on
+the fast host---and it alone beats the CPU at a single DPU. This is the
+small-transfer inefficiency of \S\ref{sec:bg} in action, and it motivates both
+oneshot dispatch and the multi-DPU regime that follows.
+
+\subsection{Scaling with DPU count}
+\label{sec:eval:scaling}
+Figure~\ref{fig:scaling} shows speedup over the CPU baseline as the number of
+DPUs---and therefore the number of independent memory zones---grows. Because
+each DPU compacts its own zone, more DPUs mean more parallel work, not faster
+compaction of a single zone. The averaged results are summarized in
+Table~\ref{tab:scaling}.
+
+\begin{table}[t]
+\caption{Mean speedup over the CPU baseline (fullcompact termination, parallel
+transfer, order 10, fill 0.5, random fragmentation). Averaged over seeds.}
+\label{tab:scaling}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Design & 1 & 2 & 4 & 8 & 16 & 32 \\
+\midrule
+Full-offload            & 0.45 & 0.83 & 1.52 & 2.70 & 4.51 & 6.90 \\
+Migration-offload, wave (b=32)      & 0.45 & 0.86 & 1.61 & 2.88 & 4.81 & 7.30 \\
+Migration-offload, oneshot          & \textbf{4.61} & \textbf{6.61} & \textbf{8.80} & \textbf{10.92} & \textbf{12.66} & \textbf{13.85} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_dpus_fullcompact_avg.png}
+  \caption{Speedup over the CPU baseline versus number of DPUs for the three main
+  designs. Each point is a system whose problem size scales with the DPU count
+  (one \SI{32}{\mega\byte} memory zone per DPU). Full compaction, order-10 target,
+  parallel transfer, fill~0.5, random fragmentation; mean of 75 seeds.}
+  \label{fig:scaling}
+\end{figure}
+
+Three findings stand out. \textbf{(1)} Every design crosses the $1\times$ line as
+DPUs are added: the wave and full-offload designs break even between 2 and 4
+DPUs and reach ${\sim}7\times$ at 32 DPUs, because parallel zone compaction
+amortizes the per-launch overhead that sank the single-DPU case. \textbf{(2)}
+\emph{Oneshot migration-offload wins everywhere}, and by a wide margin---already
+$4.6\times$ at a single DPU. Scanning the whole zone on the host once and
+dispatching a single large transfer both avoids repeated launch overhead and
+reaches sustained bus bandwidth, exactly the two costs the single-DPU analysis
+flagged. \textbf{(3)} \emph{Full-offload does not beat migration-offload}, even
+though it eliminates the host scan and sends the least data: moving the scan onto
+a slow in-order DPU core costs more than the host-side scan it replaces, and
+that scan time is on the critical path of the single launch. Minimizing transfer
+volume is not the same as minimizing latency.
+
+\subsection{Where does the DPU time go?}
+\label{sec:eval:breakdown}
+Figure~\ref{fig:breakdown} decomposes each design's latency into host scan, DPU
+scan, DPU copy, host-to-DPU (H2D) transfer, DPU-to-host (D2H) transfer, and host
+apply. The full-offload decomposition is the clearest: of its
+\SI{3249}{\micro\second}, the on-DPU scan is \SI{2603}{\micro\second} (80\%),
+while the copy it exists to perform is only \SI{237}{\micro\second} (7\%) and the
+two transfers of the compressed map and pair list are \SI{157}{\micro\second}
+each. On the split side, wave dispatch is dominated by
+\texttt{launch/transfer} (\SI{3133}{\micro\second} at batch~32), whereas oneshot
+collapses that term to \SI{102}{\micro\second} by issuing a single launch.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{breakdown_avg_defaults.png}
+  \caption{Latency breakdown per design at the default workload (1 DPU, random
+  fragmentation, single-page allocations; mean of 75 seeds). The copy phase is a
+  small fraction of total time; transfer/launch (migration-offload) and on-DPU
+  scan (full-offload) dominate.}
+  \label{fig:breakdown}
+\end{figure}
+
+This breakdown is the crux of the paper. The copy loop---the part PIM is supposed
+to accelerate---is a small slice of end-to-end time in every design. What
+determines the winner is the overhead \emph{around} the copy: how many times we
+launch, how large each transfer is, and whether the scan sits on the critical
+path. Oneshot migration-offload wins because it minimizes launches and keeps the
+scan on the fast host; full-offload minimizes transfer bytes but pays for the
+scan on a slow core.
+
+\subsection{Sensitivity to the fragmentation workload}
+\label{sec:eval:frag}
+So far we have held the workload fixed at random fragmentation with independent
+single-page allocations. The results depend strongly on that choice, and the
+dependence is very different for the two designs.
+
+Migration-offload is relatively insensitive to the spatial pattern: the host
+scan cost grows with the number of pages that must move, but the dominant term is
+the launch/transfer overhead, which depends on how the pages are dispatched
+(batch size, number of launches), not on how they are laid out.
+
+Full-offload is the opposite: because its critical path \emph{is} the on-DPU
+scan, anything that changes how much scanning it takes to uncover a movable block
+moves its speedup dramatically. Figure~\ref{fig:frag} makes this concrete by
+comparing the time breakdown across four patterns, and Table~\ref{tab:fragswing}
+quantifies the resulting speedup swing. Two axes matter. \textbf{(1)} Spatial regularity: clustered fragmentation lets the
+DPU find long movable runs quickly, whereas random or checkerboard layouts force
+it to inspect nearly every frame. \textbf{(2)} Allocation granularity: when
+occupied memory is made of larger blocks (\texttt{fixed5}) rather than isolated
+pages (\texttt{fixed0}), each migration moves more data per unit of scanning, so
+copy dominates and the DPU's fast copy loop finally pays off. Sweeping both axes,
+full-offload's speedup swings by roughly $7\times$---from $0.36\times$
+(checkerboard, single pages) to $2.4\times$ (clustered, order-5 blocks) at one
+DPU, and from $0.72\times$ to $5.0\times$ at four DPUs. In other words,
+\emph{full-offload is a bet on the fragmentation pattern}: excellent when memory
+is clumpy and coarse-grained, a net loss when it is finely and irregularly
+scattered.
+
+\begin{table}[t]
+\caption{Full-offload speedup swings by nearly $7\times$ across fragmentation
+patterns (fill~0.5, no unmovable pages, parallel). \texttt{fixed0}$=$independent
+single pages; \texttt{fixed5}$=$up to order-5 occupied blocks.}
+\label{tab:fragswing}
+\small
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Pattern & Granularity & 1 DPU & 4 DPUs \\
+\midrule
+checkerboard & fixed0 & 0.36 & 1.27 \\
+random       & fixed0 & 0.45 & 1.53 \\
+clustered    & fixed0 & 0.61 & 2.01 \\
+clustered    & fixed2 & 1.47 & 3.77 \\
+clustered    & fixed5 & \textbf{2.37} & \textbf{4.95} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.92\textwidth]{breakdown_grid.png}
+  \caption{Where compaction time goes, and how it shifts with the fragmentation
+  pattern (1 DPU, order-10 target, full compaction; mean of 75 seeds). Columns
+  vary allocation granularity (\texttt{fixed0}, independent single pages
+  $\rightarrow$ \texttt{fixed5}, up to order-5 blocks); rows vary spatial
+  regularity (random $\rightarrow$ clustered). Bars are normalized to each
+  configuration's wall time; the number above each bar is that absolute time. The
+  CPU is copy-bound everywhere. Full-offload is scan-bound on random, single-page
+  layouts (top-left, \SI{3249}{\micro\second}, 80\% scan) but becomes copy- and
+  transfer-bound---and $8\times$ faster in absolute terms---on clustered,
+  coarse-grained layouts (bottom-right, \SI{624}{\micro\second}). This is why its
+  speedup swings so widely (Table~\ref{tab:fragswing}).}
+  \label{fig:frag}
+\end{figure*}
+
+\subsection{Energy}
+\label{sec:eval:energy}
+Table~\ref{tab:energy} reports energy efficiency---host energy divided by offload
+energy, so a value above~1 means the DPU path uses less energy---for the same
+workload slice as the scaling results (Figure~\ref{fig:energy}). Because energy
+is largely tied to execution time ($E \approx P\,t$), the ordering of the designs
+mirrors the speedup ordering: oneshot migration-offload is the most efficient
+($6.3$--$8.6\times$), wave migration-offload starts below break-even and passes it
+around four DPUs, and full-offload is modestly efficient ($1.9$--$2.6\times$).
+The DPU advantage is, if anything, understated: our DPU power figure includes the
+memory itself, whereas the CPU baseline is charged only for CPU and bus energy,
+so these numbers are a conservative lower bound. Two details are worth noting.
+First, at low DPU counts oneshot's energy efficiency \emph{exceeds} its speedup
+($6.3\times$ energy vs.\ $4.6\times$ time at one DPU), because a single launch
+avoids both the wasted time and the fixed per-launch energy of repeated dispatch.
+Second, oneshot's energy efficiency peaks and gently declines past eight DPUs,
+whereas its speedup keeps climbing: parallel launches recover time but still
+spend energy, so the two metrics diverge as the system scales.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{fig_energy_dpus_fullcompact_avg.png}
+  \caption{Energy efficiency (host energy $/$ offload energy; $>1$ favors the
+  DPU) versus number of DPUs, on the same slice as the scaling figure (full
+  compaction, order-10 target, parallel transfer, fill~0.5, random
+  fragmentation).}
+  \label{fig:energy}
+\end{figure}
+
+\begin{table}[t]
+\caption{Energy efficiency (host energy $/$ offload energy; $>1$ favors the DPU),
+at the scaling slice (fullcompact, parallel, order~10, fill~0.5, random
+fragmentation).}
+\label{tab:energy}
+\small
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Design & 1 & 2 & 4 & 8 & 16 & 32 \\
+\midrule
+Full-offload         & 1.86 & 2.11 & 2.34 & 2.54 & 2.64 & 2.61 \\
+Migration, wave (b=32)   & 0.44 & 0.83 & 1.47 & 2.43 & 3.52 & 4.27 \\
+Migration, oneshot       & \textbf{6.26} & \textbf{7.36} & \textbf{8.14} & \textbf{8.64} & \textbf{8.55} & \textbf{7.69} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%==============================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{Where DPUs win.} The results point to a clear niche. DPU offload pays
+off for \emph{multi-zone, proactive} compaction---forming many contiguous blocks
+across independent zones in the background---where parallelism amortizes launch
+overhead and the host is freed for other work. It is attractive in
+energy-constrained settings for the same reason data movement is expensive
+there.
+
+\paragraph{Where DPUs lose---and how transfer granularity rescues them.} With a
+small dispatch batch on a single zone, the CPU wins: the copy work is too small
+to hide the launch and transfer overhead, and this is exactly the regime where
+the wave and full-offload designs fall below $1\times$. The failure is not
+intrinsic to the DPU---its copy loop is faster than the CPU's---but to the
+transfer granularity around it. The single most effective lever we found is
+therefore unrelated to the DPU core: increasing the compaction cluster size
+(\texttt{COMPACT\_CLUSTER\_MAX}, i.e.\ the batch) so that each transfer is larger
+and closer to sustained bandwidth. Raising it from 32 to 128 pages alone flips
+the single-DPU wave result from $0.45\times$ to $1.5\times$; dispatching the
+whole zone in one launch (oneshot) pushes it to $4.6\times$. In other words, the
+DPU is competitive even at one zone \emph{provided} it is fed coarsely enough.
+
+\paragraph{OS integration challenges.} Our model omits several costs a real
+deployment must pay, and each cuts against the offload:
+\begin{itemize}
+  \item \textbf{PTE updates and TLB shootdown.} Every migrated page needs its
+        page-table entry rewritten and stale TLB entries invalidated across
+        cores. In the wave design the host could do this while the DPU copies,
+        but if PTE/TLB work exceeds copy time it becomes the new bottleneck.
+  \item \textbf{Concurrency and failure.} A page's movable/free state can change
+        while a DPU is mid-migration; and a DPU could fault mid-copy. Both need a
+        reconciliation or rollback path that we do not model.
+  \item \textbf{Trigger policy and dual use.} A real system must decide
+        \emph{when} to launch compaction, and whether MRAM can serve as ordinary
+        DRAM when the DPUs are idle---or whether that carries a performance
+        penalty of its own.
+\end{itemize}
+
+%==============================================================================
+\section{Related Work}
+\label{sec:related}
+UPMEM is the first commercial general-purpose PIM system~\cite{devaux2019}, and
+PrIM~\cite{gomezluna2022prim} is the standard characterization of its
+performance, from which we draw our transfer-cost calibration and the
+small-transfer inefficiency that dominates our single-DPU results. Broader PIM
+context and the data-movement-energy argument are surveyed
+in~\cite{mutlu2020primer,dally2015}. PIM has been applied to system-level and
+data-movement-bound tasks---for example consumer-workload data movement on
+mobile SoCs~\cite{boroumand2018google}---but memory compaction specifically, as a
+kernel maintenance task offloaded to PIM, is to our knowledge unexplored. Our
+contribution is the head-to-head comparison of \emph{where} in the compaction
+pipeline the offload boundary should fall.
+
+%==============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+We asked whether Processing-in-Memory can accelerate memory compaction, and
+found a nuanced answer. The copy loop that PIM accelerates is not where the time
+goes; launch and transfer overhead is. So the winning move is to offload
+\emph{coarsely}---scanning once on the host and dispatching a single large
+transfer (oneshot migration-offload), which beats the CPU already at one DPU
+($4.6\times$) and reaches $13.9\times$ at 32 DPUs by compacting many zones in
+parallel, at a fraction of the energy. Even the pipelined wave design crosses
+over once its dispatch batch is made large enough, confirming that transfer
+granularity---not the DPU core---is the deciding factor.
+
+But there is no single winner. Migration-offload thrives when the kernel is
+willing to grow its migration batch (Linux' \texttt{COMPACT\_CLUSTER\_MAX},
+today only 32 pages); full-offload thrives only when memory is clumpy and
+coarse-grained, and is a net loss otherwise. The practical conclusion is
+therefore not to pick one design but to let the kernel \emph{choose}: a hybrid,
+adaptive compaction path that reads the current fragmentation---its severity,
+spatial regularity, and allocation granularity---and dispatches CPU compaction,
+batched migration-offload, or full-offload accordingly. Realizing that path
+requires the costs we did not model---page-table updates, TLB shootdown, and
+mid-migration failure handling---which we identify as the key open problems, and
+ultimately a validation of these simulated trends on real UPMEM hardware.
+
+%==============================================================================
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\end{document}
