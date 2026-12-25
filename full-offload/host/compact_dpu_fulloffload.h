@@ -11,7 +11,7 @@ extern "C" {
 }
 
 /*
- * Full-offload DPU compaction (task4).
+ * Full-offload DPU compaction.
  *
  * Sends the compressed page map to each DPU once, launches all DPUs
  * concurrently in a single launch, and lets them scan + copy entirely

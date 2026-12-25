@@ -20,7 +20,7 @@ CompactionMetrics compact_cpu_multi_zone(std::vector<BuddyAllocator>& banks, int
 // and the other with DPU (distributed), then print a side-by-side comparison.
 void compare_cpu_vs_dpu(std::vector<BuddyAllocator>& banks, dpu_set_t dpu_set, uint32_t nr_dpus, int target_order, int total_allocations_needed, bool use_parallel_xfer, int max_concurrent, Verbosity verb = Verbosity::SUMMARY);
 
-// Same but uses the task4 full-offload DPU path (DPU scans + copies).
+// Same but uses the full-offload DPU path (DPU scans + copies).
 // mode selects DPU_MODE_FIXED / TARGET / COMPACT (see common.h).
 // max_pairs_per_bank[i] is the per-zone migration limit for FIXED/TARGET
 // (ignored in COMPACT). Size must equal banks.size().

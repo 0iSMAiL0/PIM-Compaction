@@ -1,5 +1,5 @@
 /*
- * task.c - DPU binary for full-offload compaction (task4)
+ * task.c - DPU binary for full-offload compaction
  *
  * Receives a compressed page map from the host, scans + simulates copies
  * entirely on the DPU, then returns results so the host stays consistent.

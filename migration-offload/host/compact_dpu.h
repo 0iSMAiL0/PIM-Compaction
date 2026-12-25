@@ -46,7 +46,7 @@ int scan_batch_for_dpu(BuddyAllocator& bank, DPUTracker& dpu, uint64_t& scan_cyc
 // early_exit_on_target = true  (default): stops as soon as the goal
 //   (allocs_per_dpu blocks of order target_order) is met for each DPU.
 // early_exit_on_target = false : each DPU keeps waving until its own
-//   scanners cross. Equivalent of task4 COMPACT mode but on the wave path.
+//   scanners cross. Equivalent of full-offload COMPACT mode but on the wave path.
 CompactionMetrics compact_dpu_distributed(std::vector<BuddyAllocator>& banks, dpu_set_t dpu_set, uint32_t nr_dpus, int target_order, int total_allocations_needed,
                                        bool use_parallel_xfer, int max_concurrent, bool early_exit_on_target = true, Verbosity verb = Verbosity::NORMAL);
 
@@ -56,10 +56,10 @@ CompactionMetrics compact_dpu_distributed(std::vector<BuddyAllocator>& banks, dp
 //
 // early_exit_on_target = true  (default): scan stops as soon as the post-migration
 //                                         state would satisfy allocs_per_dpu blocks
-//                                         of order target_order. Mirrors task4
+//                                         of order target_order. Mirrors full-offload
 //                                         TARGET semantics on the splitoffload side.
 // early_exit_on_target = false : scan to exhaustion (scanners cross). Equivalent
-//                                of task4 COMPACT mode for splitoffload.
+//                                of full-offload COMPACT mode for splitoffload.
 CompactionMetrics compact_dpu_oneshot(std::vector<BuddyAllocator>& banks, dpu_set_t dpu_set, uint32_t nr_dpus, int target_order, int total_allocations_needed,
                                        bool use_parallel_xfer, bool early_exit_on_target = true, Verbosity verb = Verbosity::NORMAL);
 

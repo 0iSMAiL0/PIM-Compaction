@@ -23,8 +23,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-TASK4_DIR="$(pwd)"
-TASK3_DIR="$(cd ../task3 && pwd)"
+FULL_DIR="$(pwd)"
+MIGRATION_DIR="$(cd ../migration-offload && pwd)"
 
 mkdir -p results
 BREAKDOWN_CSV=results/breakdown_4dpu.csv
@@ -64,31 +64,31 @@ echo 'impl,config,seed,total_us,wall_us,cpu_scan_us,cpu_copy_us,mig_launch_us,mi
 echo 'variant,nr_dpus,seed,cpu_time_ms,off_time_ms,cpu_pages,off_pages,cpu_blocks,off_blocks,speedup' > "$SPEEDUP_CSV"
 
 # --------------------------- build helpers ------------------------------
-build_task3() {
+build_migration() {
     local batch="$1"
     [[ $DO_BUILD -eq 0 ]] && return
-    echo "    building task3 NR_DPUS=$NR_DPUS BATCH_SIZE=$batch ..."
-    ( cd "$TASK3_DIR" && make clean && make NR_DPUS="$NR_DPUS" NR_TASKLETS=1 ZONE_MB=32 BATCH_SIZE="$batch" ) >/dev/null
+    echo "    building migration-offload NR_DPUS=$NR_DPUS BATCH_SIZE=$batch ..."
+    ( cd "$MIGRATION_DIR" && make clean && make NR_DPUS="$NR_DPUS" NR_TASKLETS=1 ZONE_MB=32 BATCH_SIZE="$batch" ) >/dev/null
 }
-build_task4() {
+build_full() {
     [[ $DO_BUILD -eq 0 ]] && return
-    echo "    building task4 NR_DPUS=$NR_DPUS ..."
-    ( cd "$TASK4_DIR" && make clean && make NR_DPUS="$NR_DPUS" NR_TASKLETS=1 ZONE_MB=32 ) >/dev/null
+    echo "    building full-offload NR_DPUS=$NR_DPUS ..."
+    ( cd "$FULL_DIR" && make clean && make NR_DPUS="$NR_DPUS" NR_TASKLETS=1 ZONE_MB=32 ) >/dev/null
 }
 
-run_task3() {
+run_migration() {
     local cfg="$1" bmode="$2" seed="$3" log="$4"
-    ( cd "$TASK3_DIR" && ./bin/host_code \
+    ( cd "$MIGRATION_DIR" && ./bin/host_code \
         --order "$ORDER" --fill "${CFG_FILL[$cfg]}" --unmovable "${CFG_UNMOV[$cfg]}" \
         --fragpattern "${CFG_FRAG[$cfg]}" --allocpattern "${CFG_ALLOC[$cfg]}" \
         --transfer parallel --batch-mode "$bmode" --termination fullcompact \
         --seed "$seed" ) > "$log" 2>&1 || true
 }
-run_task4() {
+run_full() {
     local cfg="$1" mode="$2" seed="$3" log="$4"
     local extra=""
     [[ "$mode" == "TARGET" ]] && extra="--target-precompute"
-    ( cd "$TASK4_DIR" && ./bin/host_code \
+    ( cd "$FULL_DIR" && ./bin/host_code \
         --order "$ORDER" --fill "${CFG_FILL[$cfg]}" --unmovable "${CFG_UNMOV[$cfg]}" \
         --fragpattern "${CFG_FRAG[$cfg]}" --allocpattern "${CFG_ALLOC[$cfg]}" \
         --transfer parallel --compact-mode "$mode" \
@@ -243,34 +243,34 @@ ALL_CONFIGS=("${RND_CONFIGS[@]}" "${CLU_CONFIGS[@]}")
 echo "NR_DPUS=$NR_DPUS  rnd configs averaged over $NUM_SEEDS seeds (step 4); clu16 run once."
 echo
 
-# ---- task3 mig b=32 ----
-build_task3 32
+# ---- migration-offload b=32 ----
+build_migration 32
 for cfg in "${ALL_CONFIGS[@]}"; do
     echo "  [mig b=32] $cfg"
     for seed in $(config_seeds "$cfg"); do
-        run_task3 "$cfg" wave "$seed" "$TMP_LOG"
+        run_migration "$cfg" wave "$seed" "$TMP_LOG"
         record_mig mig_b32 migoffload_b32_compact "$cfg" "$seed"
     done
 done
 
-# ---- task3 mig b=128 + oneshot ----
-build_task3 128
+# ---- migration-offload b=128 + oneshot ----
+build_migration 128
 for cfg in "${ALL_CONFIGS[@]}"; do
     echo "  [mig b=128 / oneshot] $cfg"
     for seed in $(config_seeds "$cfg"); do
-        run_task3 "$cfg" wave "$seed" "$TMP_LOG"
+        run_migration "$cfg" wave "$seed" "$TMP_LOG"
         record_mig mig_b128 migoffload_b128_compact "$cfg" "$seed"
-        run_task3 "$cfg" oneshot "$seed" "$TMP_LOG"
+        run_migration "$cfg" oneshot "$seed" "$TMP_LOG"
         record_mig mig_oneshot migoffload_oneshot_compact "$cfg" "$seed"
     done
 done
 
-# ---- task4 full-offload (COMPACT; also yields CPU baseline) ----
-build_task4
+# ---- full-offload (COMPACT; also yields CPU baseline) ----
+build_full
 for cfg in "${ALL_CONFIGS[@]}"; do
     echo "  [full-offload] $cfg"
     for seed in $(config_seeds "$cfg"); do
-        run_task4 "$cfg" COMPACT "$seed" "$TMP_LOG"
+        run_full "$cfg" COMPACT "$seed" "$TMP_LOG"
         record_full "$cfg" "$seed"
     done
 done

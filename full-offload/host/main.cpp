@@ -112,8 +112,8 @@ int main(int argc, char** argv) {
     FragConfig frag                 = parse_frag_pattern("rnd");
     AllocPatternConfig alloc_pattern = parse_alloc_pattern("fixed0");
     int seed_base = 16;
-    // "fulloffload"  = task4 (DPU scans, DPU copies)
-    // "splitoffload" = task3 (CPU scans, DPU copies)
+    // "fulloffload"  = full-offload (DPU scans, DPU copies)
+    // "splitoffload" = migration-offload (CPU scans, DPU copies)
     std::string mode = "fulloffload";
 
     // CLI parsing 
@@ -180,7 +180,7 @@ int main(int argc, char** argv) {
 
         compare_cpu_vs_dpu_fulloffload(banks, dpu_set, nr_of_dpus, target_order, compact_mode, max_pairs_per_bank, use_parallel_transfer, Verbosity::TRACE);
     } else {
-        // splitoffload: task3-style CPU-scan + DPU-copy 
+        // splitoffload: migration-offload style CPU-scan + DPU-copy 
         compare_cpu_vs_dpu(banks, dpu_set, nr_of_dpus, target_order, allocations_needed, use_parallel_transfer, max_concurrent, Verbosity::NORMAL);
     }
 

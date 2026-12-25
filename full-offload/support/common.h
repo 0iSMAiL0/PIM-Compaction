@@ -21,13 +21,13 @@
 // Round x up to the nearest multiple of 8 (for MRAM DMA alignment)
 #define ROUND8(x) (((x) + 7u) & ~7u)
 
-// task3 copy command (kept for the reference implementation) 
+// Migration-offload copy command (kept for the reference implementation) 
 typedef struct {
     uint32_t src_offset;
     uint32_t dst_offset;
 } copy_cmd_t;
 
-/* task4 compressed page descriptor
+/* Full-offload compressed page descriptor
  
   Bit layout (32 bits total):
 
@@ -63,7 +63,7 @@ static inline compressed_page_t cpg_encode(int is_free, int is_movable, int is_h
          | (is_tail    ? CPG_FLAG_IS_TAIL    : 0u);
 }
 
-// task4 migration result pair 
+// Full-offload migration result pair 
 typedef struct {
     uint16_t src_pfn;
     uint16_t dst_pfn;
@@ -76,7 +76,7 @@ typedef struct {
 #define DPU_MODE_TARGET  1u  // compact until target order achieved, up to max_pairs pages 
 #define DPU_MODE_COMPACT 2u  // full compaction until scanners meet 
 
-// DPU arguments (task4 full-offload) 
+// DPU arguments (full-offload) 
 typedef struct {
     uint32_t nr_pages;       // total pages in this DPU's bank 
     uint32_t max_pairs;      // if mode FIXED/TARGET: migration limit; if mode COMPACT: 0 
@@ -84,7 +84,7 @@ typedef struct {
     uint32_t target_order;   // TARGET: desired buddy order 
 } dpu_arguments_t;
 
-/* DPU results (task4 full-offload).
+/* DPU results (full-offload).
   Total size = 32 bytes 
  
   scan_cycles = Phase 0 (tasklet 0 only): mem_alloc, mram_read of the

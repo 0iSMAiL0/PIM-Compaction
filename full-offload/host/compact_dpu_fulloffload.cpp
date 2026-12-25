@@ -16,7 +16,7 @@ extern "C" {
 #endif
 
 /* ============================================================
- * Output mode -- must match the define in task4/dpu/task.c.
+ * Output mode -- must match the define in full-offload/dpu/task.c.
  * Comment out one line and uncomment the other to switch.
  *
  *  DPU_OUTPUT_PAIRS (v1, default)

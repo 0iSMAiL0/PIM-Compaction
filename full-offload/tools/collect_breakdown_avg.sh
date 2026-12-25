@@ -17,8 +17,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-TASK4_DIR="$(pwd)"
-TASK3_DIR="$(cd ../task3 && pwd)"
+FULL_DIR="$(pwd)"
+MIGRATION_DIR="$(cd ../migration-offload && pwd)"
 
 mkdir -p results
 CSV=results/breakdown_avg.csv
@@ -52,20 +52,20 @@ if [[ "$RESUME" -ne 1 || ! -f "$CSV" ]]; then
     echo 'impl,config,seed,total_us,wall_us,cpu_scan_us,cpu_copy_us,mig_launch_us,mig_scan_us,mig_poll_us,mig_retrieve_us,mig_wait_us,mig_dpu_active_us,full_h2d_us,full_scan_us,full_copy_us,full_d2h_us,full_apply_us' > "$CSV"
 fi
 
-build_task3() {
+build_migration() {
     local batch="$1"
-    echo "    building task3 BATCH_SIZE=$batch ..."
-    ( cd "$TASK3_DIR" && make clean && make NR_DPUS=1 NR_TASKLETS=1 ZONE_MB=32 BATCH_SIZE="$batch" ) >/dev/null
+    echo "    building migration-offload BATCH_SIZE=$batch ..."
+    ( cd "$MIGRATION_DIR" && make clean && make NR_DPUS=1 NR_TASKLETS=1 ZONE_MB=32 BATCH_SIZE="$batch" ) >/dev/null
 }
 
-build_task4() {
-    echo "    building task4 ..."
-    ( cd "$TASK4_DIR" && make clean && make NR_DPUS=1 NR_TASKLETS=1 ZONE_MB=32 ) >/dev/null
+build_full() {
+    echo "    building full-offload ..."
+    ( cd "$FULL_DIR" && make clean && make NR_DPUS=1 NR_TASKLETS=1 ZONE_MB=32 ) >/dev/null
 }
 
-run_task3() {
+run_migration() {
     local cfg="$1" bmode="$2" seed="$3" log="$4"
-    ( cd "$TASK3_DIR" && ./bin/host_code \
+    ( cd "$MIGRATION_DIR" && ./bin/host_code \
         --order 10 \
         --fill         "${CFG_FILL[$cfg]}" \
         --unmovable    "${CFG_UNMOV[$cfg]}" \
@@ -77,11 +77,11 @@ run_task3() {
         --seed "$seed" ) > "$log" 2>&1 || true
 }
 
-run_task4() {
+run_full() {
     local cfg="$1" mode="$2" seed="$3" log="$4"
     local extra=""
     [[ "$mode" == "TARGET" ]] && extra="--target-precompute"
-    ( cd "$TASK4_DIR" && ./bin/host_code \
+    ( cd "$FULL_DIR" && ./bin/host_code \
         --order 10 \
         --fill         "${CFG_FILL[$cfg]}" \
         --unmovable    "${CFG_UNMOV[$cfg]}" \
@@ -149,20 +149,20 @@ emit_row() {
 #           for each config:
 #               run, parse, emit
 #
-# Total builds: 3 (task3 b=32, task3 b=128, task4). Total runs per seed:
-#   3 (task3) + 2 (task4 TARGET + COMPACT) = 5 runs per config x 4 configs = 20.
+# Total builds: 3 (migration-offload b=32, migration-offload b=128, full-offload). Total runs per seed:
+#   3 + 2 (full-offload TARGET + COMPACT) = 5 runs per config x 4 configs = 20.
 # With 250 seeds that's 5000 runs.
 
 last_seed=$(( SEED_BASE + NUM_SEEDS - 1 ))
 echo "Running seeds $SEED_BASE .. $last_seed  ($NUM_SEEDS seeds, 4 configs, 5 runs/seed/config)"
 echo
 
-# ---- task3 mig b=32 ----------------------------------------------------
-build_task3 32
+# ---- migration-offload b=32 ----------------------------------------------------
+build_migration 32
 for seed in $(seq "$SEED_BASE" "$last_seed"); do
     echo "  [mig b=32] seed=$seed"
     for cfg in "${CONFIGS[@]}"; do
-        run_task3 "$cfg" wave "$seed" "$TMP_LOG"
+        run_migration "$cfg" wave "$seed" "$TMP_LOG"
         m_l=$(parse_mig "$TMP_LOG" Launch)
         m_s=$(parse_mig "$TMP_LOG" Scan)
         m_p=$(parse_mig "$TMP_LOG" Poll)
@@ -175,12 +175,12 @@ for seed in $(seq "$SEED_BASE" "$last_seed"); do
     done
 done
 
-# ---- task3 mig b=128 (and oneshot which reuses this build) -------------
-build_task3 128
+# ---- migration-offload b=128 (and oneshot which reuses this build) -------------
+build_migration 128
 for seed in $(seq "$SEED_BASE" "$last_seed"); do
     echo "  [mig b=128 / oneshot] seed=$seed"
     for cfg in "${CONFIGS[@]}"; do
-        run_task3 "$cfg" wave "$seed" "$TMP_LOG"
+        run_migration "$cfg" wave "$seed" "$TMP_LOG"
         m_l=$(parse_mig "$TMP_LOG" Launch)
         m_s=$(parse_mig "$TMP_LOG" Scan)
         m_p=$(parse_mig "$TMP_LOG" Poll)
@@ -191,7 +191,7 @@ for seed in $(seq "$SEED_BASE" "$last_seed"); do
         tot=$(sum_us "$m_l,$m_s,$m_p,$m_r,$m_w")
         emit_row mig_b128 "$cfg" "$seed" "$tot" "$wall" "" "" "$m_l" "$m_s" "$m_p" "$m_r" "$m_w" "$m_d" "" "" "" "" ""
 
-        run_task3 "$cfg" oneshot "$seed" "$TMP_LOG"
+        run_migration "$cfg" oneshot "$seed" "$TMP_LOG"
         m_l=$(parse_mig "$TMP_LOG" Launch)
         m_s=$(parse_mig "$TMP_LOG" Scan)
         m_p=$(parse_mig "$TMP_LOG" Poll)
@@ -204,14 +204,14 @@ for seed in $(seq "$SEED_BASE" "$last_seed"); do
     done
 done
 
-# ---- task4 full-offload ------------------------------------------------
-build_task4
+# ---- full-offload ------------------------------------------------
+build_full
 for seed in $(seq "$SEED_BASE" "$last_seed"); do
     echo "  [full-offload] seed=$seed"
     for cfg in "${CONFIGS[@]}"; do
         for mode in TARGET COMPACT; do
             impl=$([[ "$mode" == "TARGET" ]] && echo full_target || echo full_compact)
-            run_task4 "$cfg" "$mode" "$seed" "$TMP_LOG"
+            run_full "$cfg" "$mode" "$seed" "$TMP_LOG"
             f_h=$(parse_full "$TMP_LOG" 'H2D \(map')
             f_s=$(parse_full "$TMP_LOG" 'Scan \(Phase 0\)')
             f_c=$(parse_full "$TMP_LOG" 'Copy \(Phase 1\)')

@@ -19,8 +19,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-TASK4_DIR="$(pwd)"
-TASK3_DIR="$(cd ../task3 && pwd)"
+FULL_DIR="$(pwd)"
+MIGRATION_DIR="$(cd ../migration-offload && pwd)"
 
 mkdir -p results
 CSV=results/speedup_avg.csv
@@ -60,32 +60,32 @@ echo
 echo 'variant,nr_dpus,seed,cpu_time_ms,off_time_ms,cpu_pages,off_pages,cpu_blocks,off_blocks,speedup' > "$CSV"
 
 # --------------------------- helpers ------------------------------------
-build_task3() {
+build_migration() {
     local dpus="$1" batch="$2"
     [[ $DO_BUILD -eq 0 ]] && return
-    echo "    building task3 NR_DPUS=$dpus BATCH_SIZE=$batch ..."
-    ( cd "$TASK3_DIR" && make clean && make NR_DPUS="$dpus" NR_TASKLETS=1 ZONE_MB=32 BATCH_SIZE="$batch" ) >/dev/null
+    echo "    building migration-offload NR_DPUS=$dpus BATCH_SIZE=$batch ..."
+    ( cd "$MIGRATION_DIR" && make clean && make NR_DPUS="$dpus" NR_TASKLETS=1 ZONE_MB=32 BATCH_SIZE="$batch" ) >/dev/null
 }
 
-build_task4() {
+build_full() {
     local dpus="$1"
     [[ $DO_BUILD -eq 0 ]] && return
-    echo "    building task4 NR_DPUS=$dpus ..."
-    ( cd "$TASK4_DIR" && make clean && make NR_DPUS="$dpus" NR_TASKLETS=1 ZONE_MB=32 ) >/dev/null
+    echo "    building full-offload NR_DPUS=$dpus ..."
+    ( cd "$FULL_DIR" && make clean && make NR_DPUS="$dpus" NR_TASKLETS=1 ZONE_MB=32 ) >/dev/null
 }
 
-run_task3() {
+run_migration() {
     local seed="$1" bmode="$2" log="$3"
-    ( cd "$TASK3_DIR" && ./bin/host_code \
+    ( cd "$MIGRATION_DIR" && ./bin/host_code \
         --order "$ORDER" --fill "$FILL" --unmovable "$UNMOV" \
         --fragpattern "$FRAG" --allocpattern "$ALLOC" \
         --transfer parallel --batch-mode "$bmode" --termination fullcompact \
         --seed "$seed" ) > "$log" 2>&1 || true
 }
 
-run_task4() {
+run_full() {
     local seed="$1" log="$2"
-    ( cd "$TASK4_DIR" && ./bin/host_code \
+    ( cd "$FULL_DIR" && ./bin/host_code \
         --order "$ORDER" --fill "$FILL" --unmovable "$UNMOV" \
         --fragpattern "$FRAG" --allocpattern "$ALLOC" \
         --transfer parallel --compact-mode COMPACT \
@@ -114,9 +114,9 @@ emit() {
 }
 
 # Run one (variant, nr_dpus, seed) and append a CSV row.
-record_task3() {
+record_migration() {
     local variant="$1" dpus="$2" seed="$3" bmode="$4"
-    run_task3 "$seed" "$bmode" "$TMP_LOG"
+    run_migration "$seed" "$bmode" "$TMP_LOG"
 
     local tm; tm=$(parse_metric "$TMP_LOG" "Total time" 4 6)
     local pm; pm=$(parse_metric "$TMP_LOG" "Pages migrated" 4 5)
@@ -132,9 +132,9 @@ record_task3() {
          "${cpu_p:-}" "${off_p:-}" "${cpu_b:-}" "${off_b:-}" "${sp:-}"
 }
 
-record_task4() {
+record_full() {
     local dpus="$1" seed="$2"
-    run_task4 "$seed" "$TMP_LOG"
+    run_full "$seed" "$TMP_LOG"
 
     local tm; tm=$(parse_metric "$TMP_LOG" "Total time" 4 6)
     local pm; pm=$(parse_metric "$TMP_LOG" "Pages migrated" 4 5)
@@ -151,45 +151,45 @@ record_task4() {
 }
 
 # --------------------------- main ---------------------------------------
-# For each nr_dpus we need 3 task3 builds (b=32, 64, 128) and 1 task4 build.
+# For each nr_dpus we need 3 migration-offload builds (b=32, 64, 128) and 1 full-offload build.
 # At nr_dpus=1 we also need b=64 because Figure 1 includes mig b=64.
 
 for dpus in "${NR_DPUS_LIST[@]}"; do
     echo "==== NR_DPUS=$dpus ===="
 
-    # ---- task3 b=32 ----
-    build_task3 "$dpus" 32
+    # ---- migration-offload b=32 ----
+    build_migration "$dpus" 32
     for seed in $(seq "$SEED_BASE" "$last_seed"); do
-        record_task3 migoffload_b32_compact "$dpus" "$seed" wave
+        record_migration migoffload_b32_compact "$dpus" "$seed" wave
     done
-    echo "  task3 b=32 done"
+    echo "  migration-offload b=32 done"
 
-    # ---- task3 b=64 (figure 1 only, nr_dpus=1) ----
+    # ---- migration-offload b=64 (figure 1 only, nr_dpus=1) ----
     if [[ "$dpus" -eq 1 ]]; then
-        build_task3 "$dpus" 64
+        build_migration "$dpus" 64
         for seed in $(seq "$SEED_BASE" "$last_seed"); do
-            record_task3 migoffload_b64_compact "$dpus" "$seed" wave
+            record_migration migoffload_b64_compact "$dpus" "$seed" wave
         done
-        echo "  task3 b=64 done"
+        echo "  migration-offload b=64 done"
     fi
 
-    # ---- task3 b=128 + oneshot ----
-    build_task3 "$dpus" 128
+    # ---- migration-offload b=128 + oneshot ----
+    build_migration "$dpus" 128
     for seed in $(seq "$SEED_BASE" "$last_seed"); do
         # b=128 needed only for Figure 1 (nr_dpus=1); skip otherwise to save time
         if [[ "$dpus" -eq 1 ]]; then
-            record_task3 migoffload_b128_compact "$dpus" "$seed" wave
+            record_migration migoffload_b128_compact "$dpus" "$seed" wave
         fi
-        record_task3 migoffload_oneshot_compact "$dpus" "$seed" oneshot
+        record_migration migoffload_oneshot_compact "$dpus" "$seed" oneshot
     done
-    echo "  task3 b=128 + oneshot done"
+    echo "  migration-offload b=128 + oneshot done"
 
-    # ---- task4 fulloffload_compact ----
-    build_task4 "$dpus"
+    # ---- full-offload, COMPACT ----
+    build_full "$dpus"
     for seed in $(seq "$SEED_BASE" "$last_seed"); do
-        record_task4 "$dpus" "$seed"
+        record_full "$dpus" "$seed"
     done
-    echo "  task4 full compact done"
+    echo "  full-offload compact done"
 done
 
 rm -f "$TMP_LOG"

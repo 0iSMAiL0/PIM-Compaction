@@ -10,12 +10,12 @@
 #   clu16_f5    fill=0.5 unmov=0.0 frag=clustered16  alloc=fixed5
 #
 # Implementations:
-#   cpu              (CPU baseline; numbers come from any task3 run's "[Done]" line)
-#   mig_b32          task3 wave   BATCH_SIZE=32  --termination target
-#   mig_b128         task3 wave   BATCH_SIZE=128 --termination target
-#   mig_oneshot      task3 oneshot (reuses BATCH_SIZE=128 build)
-#   full_target      task4 fulloffload  --compact-mode TARGET --target-precompute
-#   full_compact     task4 fulloffload  --compact-mode COMPACT
+#   cpu              (CPU baseline; numbers come from any migration-offload run's "[Done]" line)
+#   mig_b32          migration-offload wave   BATCH_SIZE=32  --termination target
+#   mig_b128         migration-offload wave   BATCH_SIZE=128 --termination target
+#   mig_oneshot      migration-offload oneshot (reuses BATCH_SIZE=128 build)
+#   full_target      full-offload  --compact-mode TARGET --target-precompute
+#   full_compact     full-offload  --compact-mode COMPACT
 #
 # CSV columns:
 #   impl, config, total_us,
@@ -26,8 +26,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-TASK4_DIR="$(pwd)"
-TASK3_DIR="$(cd ../task3 && pwd)"
+FULL_DIR="$(pwd)"
+MIGRATION_DIR="$(cd ../migration-offload && pwd)"
 
 mkdir -p results
 CSV=results/breakdown.csv
@@ -47,20 +47,20 @@ CFG_FILL[clu16_f0]=0.5;   CFG_UNMOV[clu16_f0]=0.0;   CFG_FRAG[clu16_f0]=clustere
 CFG_FILL[clu16_f5]=0.5;   CFG_UNMOV[clu16_f5]=0.0;   CFG_FRAG[clu16_f5]=clustered16;  CFG_ALLOC[clu16_f5]=fixed5
 
 # --------------------------------------------------------------------------
-build_task3() {
+build_migration() {
     local batch="$1"
-    echo "    building task3 BATCH_SIZE=$batch ..."
-    ( cd "$TASK3_DIR" && make clean && make NR_DPUS=1 NR_TASKLETS=1 ZONE_MB=32 BATCH_SIZE="$batch" ) >/dev/null
+    echo "    building migration-offload BATCH_SIZE=$batch ..."
+    ( cd "$MIGRATION_DIR" && make clean && make NR_DPUS=1 NR_TASKLETS=1 ZONE_MB=32 BATCH_SIZE="$batch" ) >/dev/null
 }
 
-build_task4() {
-    echo "    building task4 ..."
-    ( cd "$TASK4_DIR" && make clean && make NR_DPUS=1 NR_TASKLETS=1 ZONE_MB=32 ) >/dev/null
+build_full() {
+    echo "    building full-offload ..."
+    ( cd "$FULL_DIR" && make clean && make NR_DPUS=1 NR_TASKLETS=1 ZONE_MB=32 ) >/dev/null
 }
 
-run_task3() {
+run_migration() {
     local cfg="$1" bmode="$2" log="$3"
-    ( cd "$TASK3_DIR" && ./bin/host_code \
+    ( cd "$MIGRATION_DIR" && ./bin/host_code \
         --order 10 \
         --fill         "${CFG_FILL[$cfg]}" \
         --unmovable    "${CFG_UNMOV[$cfg]}" \
@@ -71,11 +71,11 @@ run_task3() {
         --termination fullcompact ) > "$log" 2>&1 || true
 }
 
-run_task4() {
+run_full() {
     local cfg="$1" mode="$2" log="$3"
     local extra=""
     [[ "$mode" == "TARGET" ]] && extra="--target-precompute"
-    ( cd "$TASK4_DIR" && ./bin/host_code \
+    ( cd "$FULL_DIR" && ./bin/host_code \
         --order 10 \
         --fill         "${CFG_FILL[$cfg]}" \
         --unmovable    "${CFG_UNMOV[$cfg]}" \
@@ -107,7 +107,7 @@ parse_full() {
         | sed -E "s/.*:[[:space:]]+([0-9.]+)[[:space:]]+us.*/\1/"
 }
 
-# Sum DPU active times across all DPUs in a task3 log:
+# Sum DPU active times across all DPUs in a migration-offload log:
 #   "  |    DPU 0: 34.68 us active  (4.0%)"
 parse_mig_dpu_active() {
     grep -E "\|[[:space:]]+DPU [0-9]+:[[:space:]]+[0-9.]+[[:space:]]+us active" "$1" \
@@ -115,14 +115,14 @@ parse_mig_dpu_active() {
         | awk 'BEGIN { t = 0 } { t += $1 } END { printf "%.3f", t }'
 }
 
-# Total wall time in us (task3 mig prints "Total wall time : 0.867 ms")
+# Total wall time in us (migration-offload prints "Total wall time : 0.867 ms")
 parse_mig_wall_us() {
     grep -m1 -E "Total wall time" "$1" \
         | sed -E 's/.*Total wall time[[:space:]]+:[[:space:]]+([0-9.]+)[[:space:]]+ms.*/\1/' \
         | awk '{ printf "%.3f", $1 * 1000.0 }'
 }
 
-# Task4 full-offload wall time in us (from compare.cpp's "Total time")
+# Full-offload wall time in us (from compare.cpp's "Total time")
 # but easier: take "Simulated time" of DPU side. Look for the second
 # "Simulated time" line or the DPU side's "Total time" in compare table.
 parse_full_wall_us() {
@@ -164,17 +164,17 @@ emit_row() {
 
 # --------------------------------------------------------------------------
 # Main loop
-# For each task3 batch-size build, we run all three configs back-to-back to
-# amortise build cost. Same for task4.
+# For each migration-offload batch-size build, we run all three configs back-to-back to
+# amortise build cost. Same for full-offload.
 
-# ---- task3 mig b=32 -----------------------------------------------------
+# ---- migration-offload b=32 -----------------------------------------------------
 # (mig runs use --termination fullcompact so they are directly comparable to
 #  CPU baseline / full_compact instead of stopping after the first target block.)
-build_task3 32
+build_migration 32
 for cfg in "${CONFIGS[@]}"; do
     log="$LOGDIR/mig_b32_${cfg}.log"
     echo "  running mig_b32 / $cfg ..."
-    run_task3 "$cfg" wave "$log"
+    run_migration "$cfg" wave "$log"
 
     m_l=$(parse_mig "$log" Launch)
     m_s=$(parse_mig "$log" Scan)
@@ -187,12 +187,12 @@ for cfg in "${CONFIGS[@]}"; do
     emit_row mig_b32 "$cfg" "$tot" "$wall" "" "" "$m_l" "$m_s" "$m_p" "$m_r" "$m_w" "$m_d" "" "" "" "" ""
 done
 
-# ---- task3 mig b=128 (target & oneshot reuse this build) ---------------
-build_task3 128
+# ---- migration-offload b=128 (target & oneshot reuse this build) ---------------
+build_migration 128
 for cfg in "${CONFIGS[@]}"; do
     log="$LOGDIR/mig_b128_${cfg}.log"
     echo "  running mig_b128 / $cfg ..."
-    run_task3 "$cfg" wave "$log"
+    run_migration "$cfg" wave "$log"
     m_l=$(parse_mig "$log" Launch)
     m_s=$(parse_mig "$log" Scan)
     m_p=$(parse_mig "$log" Poll)
@@ -205,7 +205,7 @@ for cfg in "${CONFIGS[@]}"; do
 
     log="$LOGDIR/mig_oneshot_${cfg}.log"
     echo "  running mig_oneshot / $cfg ..."
-    run_task3 "$cfg" oneshot "$log"
+    run_migration "$cfg" oneshot "$log"
     m_l=$(parse_mig "$log" Launch)
     m_s=$(parse_mig "$log" Scan)
     m_p=$(parse_mig "$log" Poll)
@@ -217,15 +217,15 @@ for cfg in "${CONFIGS[@]}"; do
     emit_row mig_oneshot "$cfg" "$tot" "$wall" "" "" "$m_l" "$m_s" "$m_p" "$m_r" "$m_w" "$m_d" "" "" "" "" ""
 done
 
-# ---- task4 full-offload (only COMPACT mode is shown in the figure) -----
+# ---- full-offload (only COMPACT mode is shown in the figure) -----
 # We still run TARGET for completeness so the CSV is self-contained.
-build_task4
+build_full
 for cfg in "${CONFIGS[@]}"; do
     for mode in TARGET COMPACT; do
         impl=$([[ "$mode" == "TARGET" ]] && echo full_target || echo full_compact)
         log="$LOGDIR/${impl}_${cfg}.log"
         echo "  running $impl / $cfg ..."
-        run_task4 "$cfg" "$mode" "$log"
+        run_full "$cfg" "$mode" "$log"
 
         f_h=$(parse_full "$log" 'H2D \(map')
         f_s=$(parse_full "$log" 'Scan \(Phase 0\)')

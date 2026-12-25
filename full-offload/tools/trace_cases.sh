@@ -3,7 +3,7 @@
 # chance of revealing subtle bugs that may not change the final block
 # count. Each case writes a full TRACE-level log to results/.
 #
-# Run from the task4/ directory inside the docker container:
+# Run from the full-offload/ directory inside the docker container:
 #     ./tools/trace_cases.sh
 #
 # Then open each results/trace_<name>.log and inspect:
