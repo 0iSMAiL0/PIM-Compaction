@@ -8,7 +8,7 @@ Semester project, SAFARI Research Group, ETH Zürich, Spring 2026.
 This repository studies whether **UPMEM DPUs** (Processing-in-Memory) can
 accelerate **Linux memory compaction**. Compaction is dominated by page copying
 rather than computation, which makes it a natural candidate for offloading to
-compute placed next to the data. We build a metadata-accurate simulator around a
+compute placed next to the data. I build a metadata-accurate simulator around a
 faithful Linux-style buddy allocator, implement two DPU-offload designs, and
 compare them against a CPU-only baseline across a range of fragmentation
 workloads and DPU counts.
