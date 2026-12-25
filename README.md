@@ -1,6 +1,9 @@
 # Memory Compaction Acceleration with Processing-in-Memory DPUs
 
-Semester project, SAFARI Research Group, ETH Zürich.
+Semester project, SAFARI Research Group, ETH Zürich, Spring 2026.
+
+[Report (PDF)](report/Memory_Compaction_Acceleration_in_Android_Mobile_Devices_Using_Processing_in_Memory_DPUs.pdf) |
+[Slides](Presentation/OS-HW%20Co-design%20for%20PIM-based%20Memory%20Defragmentation.pptx)
 
 This repository studies whether **UPMEM DPUs** (Processing-in-Memory) can
 accelerate **Linux memory compaction**. Compaction is dominated by page copying
@@ -24,9 +27,36 @@ simulator's hardware cycle counters; host time, transfer time, and energy are
 **modeled** analytically from published UPMEM figures (see
 [`task4/support/types.h`](task4/support/types.h)).
 
+## Results
+
+Speedup over the CPU baseline when each DPU compacts its own 32 MB zone. DPU
+time is measured on the UPMEM simulator; host and transfer time come from the
+cost model. Full compaction, order-10 target, half-full memory with random
+fragmentation, mean of 75 seeds.
+
+| Design | 1 DPU | 4 DPUs | 32 DPUs |
+|--------|------:|-------:|--------:|
+| Migration-offload, oneshot | 4.61x | 8.80x | 13.85x |
+| Migration-offload, wave (batch of 32) | 0.45x | 1.61x | 7.30x |
+| Full-offload | 0.45x | 1.52x | 6.90x |
+
+![Speedup against number of DPUs for the three designs](Overleaf/Memory_Compaction_Acceleration_in_Android_Mobile_Devices_Using_Processing_in_Memory_DPUs/figures/fig_dpus_fullcompact_avg.png)
+
+- The DPUs copy pages quickly. Launching them and moving data to and from them is
+  what costs time, so a few large transfers beat many small ones.
+- For the wave design on one DPU, going from batches of 32 pages to 128 turns a
+  slowdown (0.45x) into a 1.5x speedup.
+- Full-offload depends heavily on the fragmentation pattern: from 0.36x to 2.37x
+  on one DPU. No single design wins on every pattern.
+
+The energy results and the full parameter sweep are in the report.
+
 ## Repository layout
 
 ```
+report/            Final report (PDF)
+Presentation/      Slides
+Overleaf/          LaTeX source and figures of the report
 container/         Docker/Podman scripts + Dockerfile for the UPMEM SDK toolchain
 task3/             Migration-offload (CPU scans, DPU copies)
   host/            Host driver: CPU baseline, DPU dispatch, comparison
@@ -83,7 +113,7 @@ Run-time parameters are CLI flags.
 | `--fill F` | Fraction of occupied frames at start |
 | `--unmovable F` | Fraction of occupied pages that are unmovable |
 | `--fragpattern P` | `rnd \| checkerboard \| clustered8 \| clustered16 \| clustered32` |
-| `--allocpattern P` | `fixed0 \| fixed3 \| ...` — max order of occupied allocations |
+| `--allocpattern P` | `fixed0 \| fixed3 \| ...`: max order of occupied allocations |
 | `--transfer parallel\|serial` | Host↔DPU transfer model |
 | `--seed N` | Fragmentation RNG seed |
 | task3: `--batch-mode wave\|oneshot`, `--termination target\|fullcompact` | dispatch & stop axes |
@@ -113,5 +143,5 @@ tracked by git (see [`.gitignore`](.gitignore)).
 - MRAM DMA transfers are capped at **2048 bytes** per instruction; buffers larger
   than that are transferred in chunks (see the `*_chunked` helpers in the DPU
   kernels).
-- `task4`'s `--mode splitoffload` path is **not maintained** — the canonical
-  migration-offload implementation is `task3`.
+- `task4`'s `--mode splitoffload` path is **not maintained**. Use `task3` for
+  migration-offload.
